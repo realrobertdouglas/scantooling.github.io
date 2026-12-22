@@ -10,6 +10,12 @@ import { Scanner } from './scanner.js';
 
 const el = (id) => document.getElementById(id);
 
+// A browser lets a page reach a scanner only over https (or on localhost),
+// so a visit over plain http moves to the https address.
+if (!window.isSecureContext && location.protocol === 'http:') {
+  location.replace(location.href.replace(/^http:/, 'https:'));
+}
+
 // ---- choices, kept between visits -------------------------------------------
 
 const DEFAULTS = {

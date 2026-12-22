@@ -2,7 +2,7 @@
 
 Scan paper with a ScanSnap iX500 from a web page, with nothing to install.
 
-**Open it: https://realrobertdouglas.github.io/scantooling.github.io/**
+**Open it: https://douglas.lol/scantooling.github.io/**
 
 1. Open the page in Chrome or Edge on a computer. Safari and Firefox cannot talk to a scanner.
 2. Plug in the scanner, open its lid, and quit any other scanning app.
