@@ -3,8 +3,9 @@
 // Nothing here touches the screen, the scanner or a file, so all of it is
 // covered by pages.test.js.
 //
-// A page is { id, seq, side, width, height, dpi, blank, out }. `seq` is the
-// order its sheet came in and `side` is 0 for a front, 1 for a back. `out`
+// A page is { id, seq, side, source, width, height, dpi, blank, out }. `seq` is
+// the order its sheet came in, `side` is 0 for a front, 1 for a back, and
+// `source` is 'scan' for a sheet from the scanner or 'picture' for a file. `out`
 // says why a page is left out of the PDF: null (it is kept), 'blank' (the
 // clean-up judged it empty) or 'removed' (a person removed it).
 
@@ -46,6 +47,63 @@ export function move(list, id, by, seeLeftOut) {
   const next = [...list];
   [next[from], next[to]] = [next[to], next[from]];
   return next;
+}
+
+const sourceOf = (page) => page.source || 'scan';
+
+/// The number each sheet goes by: sheets from the scanner count 1, 2, 3 in
+/// the order they were fed, and pictures count on their own.
+export function sheetNumbers(list) {
+  const numbers = new Map();
+  for (const source of ['scan', 'picture']) {
+    const seqs = [...new Set(list.filter((page) => sourceOf(page) === source).map((page) => page.seq))];
+    seqs.sort((a, b) => a - b).forEach((seq, at) => numbers.set(seq, at + 1));
+  }
+  return numbers;
+}
+
+/// The pages on screen, gathered by sheet, so a front sits beside its back.
+/// Faces of one sheet make one group while they are next to each other; a
+/// face a person has moved away stands alone, still under its sheet's name.
+/// Each face carries `number`, its page number in the PDF, or 0 when it is
+/// left out.
+export function groups(list, seeLeftOut) {
+  const numbers = sheetNumbers(list);
+  const out = [];
+  let number = 0;
+  for (const page of list) {
+    const isKept = page.out === null;
+    if (isKept) number += 1;
+    if (!isKept && !seeLeftOut) continue;
+    const face = { page, number: isKept ? number : 0 };
+    const last = out[out.length - 1];
+    if (last && last.seq === page.seq) last.faces.push(face);
+    else out.push({ seq: page.seq, source: sourceOf(page), number: numbers.get(page.seq), faces: [face] });
+  }
+  return out;
+}
+
+/// "Sheet 3" or "Picture 2".
+export const groupTitle = ({ source, number }) => `${source === 'picture' ? 'Picture' : 'Sheet'} ${number}`;
+
+/// Which face of its sheet a page is: "Front", "Back", or '' for a picture.
+export function sideWord(page) {
+  if (sourceOf(page) === 'picture') return '';
+  return page.side === 0 ? 'Front' : 'Back';
+}
+
+/// "Sheet 3, front" or "Picture 2".
+export function faceWords(page, list) {
+  const title = groupTitle({ source: sourceOf(page), number: sheetNumbers(list).get(page.seq) });
+  const side = sideWord(page);
+  return side ? `${title}, ${side.toLowerCase()}` : title;
+}
+
+/// Where a face stands: "Page 4", "Blank, left out" or "Removed".
+export function standing(page, number) {
+  if (page.out === 'blank') return 'Blank, left out';
+  if (page.out === 'removed') return 'Removed';
+  return `Page ${number}`;
 }
 
 const pages = (n) => (n === 1 ? '1 page' : `${n} pages`);

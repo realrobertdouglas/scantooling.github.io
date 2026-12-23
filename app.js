@@ -20,6 +20,7 @@ if (!window.isSecureContext && location.protocol === 'http:') {
 
 const DEFAULTS = {
   paper: 'letter', dpi: 300, bothSides: true, blanks: true, straighten: true, whiten: true, buttonScans: true,
+  seeLeftOut: true,
 };
 const settings = { ...DEFAULTS };
 try {
@@ -33,7 +34,7 @@ const keep = () => localStorage.setItem('scantooling.settings', JSON.stringify(s
 
 const state = {
   list: [],          // every page, in order; see pages.js
-  seeLeftOut: false, // blank and removed pages are drawn, dimmed
+  seeLeftOut: settings.seeLeftOut, // blank and removed faces are drawn beside their sheet, dimmed
   scanning: false,
   stopAsked: false,
   saved: true,       // the kept pages are all in a file somewhere
@@ -151,14 +152,30 @@ function drawButtons() {
   el('totals').textContent = count.kept ? `${pages(count.kept)}, about ${P.sizeWords(size)}` : '';
 }
 
-function card(page, number) {
+function card({ page, number }) {
   const out = page.out !== null;
+  const side = P.sideWord(page);
+  const name = P.faceWords(page, state.list);
   const box = document.createElement('div');
   box.className = out ? 'page out' : 'page';
 
+  // The top line says which face this is and where it stands.
+  const top = document.createElement('div');
+  top.className = 'top';
+  if (side) {
+    const chip = document.createElement('span');
+    chip.className = `side ${side.toLowerCase()}`;
+    chip.textContent = side;
+    top.append(chip);
+  }
+  const where = document.createElement('span');
+  where.className = 'where';
+  where.textContent = P.standing(page, number);
+  top.append(where);
+
   const sheet = document.createElement('button');
   sheet.className = 'sheet';
-  sheet.setAttribute('aria-label', out ? `Open the ${page.out} page` : `Open page ${number}`);
+  sheet.setAttribute('aria-label', `Open ${name}`);
   sheet.onclick = () => openViewer(page.id);
   const img = document.createElement('img');
   img.src = page.thumb;
@@ -168,21 +185,31 @@ function card(page, number) {
 
   const row = document.createElement('div');
   row.className = 'row';
-  const label = document.createElement('span');
-  label.className = 'number';
-  label.textContent = out ? page.out : String(number);
   const act = document.createElement('button');
   act.textContent = out ? 'Put back' : 'Remove';
+  act.setAttribute('aria-label', `${out ? 'Put back' : 'Remove'} ${name}`);
   act.onclick = () => (out ? putBack(page.id) : remove(page.id));
-  row.append(label, act);
+  row.append(act);
 
-  box.append(sheet, row);
+  box.append(top, sheet, row);
+  return box;
+}
+
+function group(one) {
+  const box = document.createElement('section');
+  box.className = 'group';
+  const title = document.createElement('h2');
+  title.textContent = P.groupTitle(one);
+  const faces = document.createElement('div');
+  faces.className = 'faces';
+  faces.append(...one.faces.map(card));
+  box.append(title, faces);
   return box;
 }
 
 function drawGrid() {
   const grid = el('grid');
-  const seen = state.list.filter((page) => state.seeLeftOut || page.out === null);
+  const seen = P.groups(state.list, state.seeLeftOut);
   if (seen.length === 0) {
     const empty = document.createElement('p');
     empty.id = 'empty';
@@ -194,8 +221,7 @@ function drawGrid() {
     grid.replaceChildren(empty);
     return;
   }
-  let number = 0;
-  grid.replaceChildren(...seen.map((page) => card(page, page.out === null ? ++number : 0)));
+  grid.replaceChildren(...seen.map(group));
 }
 
 function draw() {
@@ -239,8 +265,9 @@ function drawViewer() {
   }
   const keptPages = P.kept(state.list);
   const at = keptPages.findIndex((p) => p.id === page.id);
+  const name = P.faceWords(page, state.list);
   el('viewer-title').textContent =
-    page.out === null ? `Page ${at + 1} of ${keptPages.length}` : `A ${page.out} page, left out`;
+    page.out === null ? `${name} · Page ${at + 1} of ${keptPages.length}` : `${name} · ${P.standing(page, 0)}`;
   el('viewer-remove').textContent = page.out === null ? 'Remove' : 'Put back';
   const busy = !!page.turning;
   el('turn-left').disabled = busy;
@@ -279,10 +306,11 @@ function putBack(id) {
   changed();
 }
 
-function addPages(seq, cleaned, dpi) {
+function addPages(seq, cleaned, dpi, source) {
   const made = cleaned.map((page) => ({
     id: ++state.nextId,
     seq,
+    source,
     side: page.side,
     width: page.width,
     height: page.height,
@@ -326,7 +354,6 @@ function newDocument() {
   const count = P.counts(state.list);
   state.undo = state.list;
   state.list = [];
-  state.seeLeftOut = false;
   closeViewer();
   changed();
   say(`Cleared ${pages(count.kept)}.`);
@@ -381,7 +408,7 @@ async function onSheet(sheet) {
       },
       [sheet.front.buffer, sheet.back.buffer],
     )
-    .then(({ pages: cleaned }) => addPages(seq, cleaned, sheet.dpi), cleanFailed);
+    .then(({ pages: cleaned }) => addPages(seq, cleaned, sheet.dpi, 'scan'), cleanFailed);
 }
 
 async function startScan() {
@@ -454,7 +481,7 @@ async function addFiles(files) {
     const seq = ++state.seq;
     return pool
       .run({ kind: 'picture', file, dpi: settings.dpi, flags })
-      .then(({ pages: cleaned }) => addPages(seq, cleaned, settings.dpi), (error) => (failed = error));
+      .then(({ pages: cleaned }) => addPages(seq, cleaned, settings.dpi, 'picture'), (error) => (failed = error));
   });
   await Promise.all(work);
   if (failed) say(failed.message, 'bad');
@@ -573,6 +600,8 @@ function wireButtons() {
   el('download').onclick = download;
   el('show-left-out').onclick = () => {
     state.seeLeftOut = !state.seeLeftOut;
+    settings.seeLeftOut = state.seeLeftOut;
+    keep();
     draw();
   };
 
@@ -636,6 +665,6 @@ async function begin() {
 }
 
 // For checking the page from a script: nothing here is used by the page itself.
-window.scanTooling = { state, settings, addFiles, makePdf, pool };
+window.scanTooling = { state, settings, addFiles, addPages, makePdf, pool };
 
 begin();
