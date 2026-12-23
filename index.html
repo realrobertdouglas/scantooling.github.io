@@ -65,6 +65,8 @@
   fieldset { border: 0; margin: 0 0 18px; padding: 0; }
   legend { padding: 0; margin-bottom: 6px; font-weight: 700; }
   label { display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer; }
+  label.over { padding-bottom: 4px; cursor: default; }
+  #startLook { margin-bottom: 6px; }
   select { width: 100%; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); }
   .note { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
   summary { display: none; font-weight: 700; cursor: pointer; padding: 4px 0; }
@@ -94,7 +96,11 @@
     background: #ffffff; overflow: hidden; cursor: zoom-in;
   }
   .page .sheet img { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .page .row { display: flex; justify-content: flex-end; margin-top: 7px; }
+  .page .look {
+    min-height: 17px; margin-top: 5px; font-size: 12px; font-weight: 600; color: var(--focus);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .page .row { display: flex; justify-content: flex-end; margin-top: 4px; }
   .page .row button { padding: 3px 9px; font-size: 13px; border-radius: 6px; }
   .page.out { box-shadow: none; border-style: dashed; }
   .page.out .sheet { opacity: 0.35; }
@@ -109,16 +115,36 @@
 
   dialog {
     border: 1px solid var(--border); border-radius: 12px; padding: 0; background: var(--surface); color: var(--text);
-    width: min(96vw, 900px); max-height: 96vh;
+    width: min(96vw, 1180px); max-height: 96vh;
   }
   dialog::backdrop { background: rgba(10, 12, 18, 0.72); }
   .viewer { display: flex; flex-direction: column; max-height: 96vh; }
-  .viewer .top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .viewer .top { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
   .viewer .top strong { margin-right: auto; }
-  .viewer .pic { flex: 1; min-height: 0; overflow: auto; background: var(--surface-2); padding: 12px; text-align: center; }
+  /* The page on the left, and beside it how the page is drawn. */
+  .viewer .mid { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 286px; grid-template-rows: minmax(0, 1fr); }
+  .viewer .pic { min-height: 0; overflow: auto; background: var(--surface-2); padding: 12px; text-align: center; }
   .viewer .pic img { max-width: 100%; height: auto; background: #ffffff; box-shadow: var(--shadow); }
+  .viewer .pic.holding { outline: 3px solid var(--focus); outline-offset: -3px; }
+  .viewer .how { min-height: 0; overflow: auto; padding: 12px 14px 14px; border-left: 1px solid var(--border); }
+  .viewer h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .looks { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .looks button { padding: 10px 6px; white-space: normal; }
+  button[aria-pressed="true"] { background: #1f5fd6; border-color: #1f5fd6; color: #ffffff; }
+  button[aria-pressed="true"]:hover:not(:disabled) { background: #1a51b8; }
+  #look-says { margin: 8px 0 6px; min-height: 63px; font-size: 14px; color: var(--muted); }
+  .viewer .stack { display: grid; gap: 8px; margin-top: 8px; }
+  .viewer .stack button { white-space: normal; }
+  #hold-scan { touch-action: none; user-select: none; -webkit-user-select: none; }
+  .viewer hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
+  .viewer .acts { display: flex; flex-wrap: wrap; gap: 8px; }
+  .viewer .acts button { flex: 1 1 40%; }
 
   @media (max-width: 760px) {
+    .viewer .mid { display: block; overflow: auto; }
+    .viewer .pic { max-height: 46vh; }
+    .viewer .how { border-left: 0; border-top: 1px solid var(--border); overflow: visible; }
+    #look-says { min-height: 42px; }
     .body { flex-direction: column; }
     aside { width: auto; border-right: 0; border-bottom: 1px solid var(--border); padding: 8px 18px 10px; }
     summary { display: list-item; }
@@ -172,9 +198,11 @@
     </fieldset>
     <fieldset>
       <legend>Clean-up</legend>
-      <label><input type="checkbox" id="blanks"> Leave out blank pages</label>
+      <label class="over" for="startLook">New pages start as</label>
+      <select id="startLook"></select>
       <label><input type="checkbox" id="straighten"> Straighten and trim</label>
-      <label><input type="checkbox" id="whiten"> Whiten the paper</label>
+      <label><input type="checkbox" id="blanks"> Leave out blank pages</label>
+      <p class="note">Open a page to change its look afterwards.</p>
     </fieldset>
     <fieldset>
       <legend>Scanner</legend>
@@ -199,14 +227,29 @@
   <div class="viewer">
     <div class="top">
       <strong id="viewer-title">Page</strong>
-      <button id="turn-left">Turn left</button>
-      <button id="turn-right">Turn right</button>
-      <button id="earlier">Move earlier</button>
-      <button id="later">Move later</button>
-      <button id="viewer-remove">Remove</button>
       <button id="viewer-close">Close</button>
     </div>
-    <div class="pic"><img id="viewer-img" alt=""></div>
+    <div class="mid">
+      <div class="pic" id="viewer-pic"><img id="viewer-img" alt=""></div>
+      <div class="how">
+        <h3 id="looks-title">Look</h3>
+        <div class="looks" id="looks" role="group" aria-labelledby="looks-title"></div>
+        <p id="look-says" aria-live="polite"></p>
+        <label><input type="checkbox" id="page-straight"> Straighten and trim</label>
+        <div class="stack">
+          <button id="look-all"></button>
+          <button id="hold-scan" aria-pressed="false">Hold to see the scan</button>
+        </div>
+        <hr>
+        <div class="acts">
+          <button id="turn-left">Turn left</button>
+          <button id="turn-right">Turn right</button>
+          <button id="earlier">Move earlier</button>
+          <button id="later">Move later</button>
+          <button id="viewer-remove">Remove</button>
+        </div>
+      </div>
+    </div>
   </div>
 </dialog>
 

@@ -2,7 +2,7 @@
 //
 // What lives where:
 //   scanner.js  talks to the iX500 over USB
-//   worker.js   cleans pages and writes the PDF, off to one side
+//   worker.js   cleans pages, draws them in a look, and writes the PDF, off to one side
 //   pages.js    the list of pages and the words about it (tested)
 
 import * as P from './pages.js';
@@ -19,12 +19,14 @@ if (!window.isSecureContext && location.protocol === 'http:') {
 // ---- choices, kept between visits -------------------------------------------
 
 const DEFAULTS = {
-  paper: 'letter', dpi: 300, bothSides: true, blanks: true, straighten: true, whiten: true, buttonScans: true,
+  paper: 'letter', dpi: 300, bothSides: true, blanks: true, straighten: true, startLook: 'clean', buttonScans: true,
   seeLeftOut: true,
 };
 const settings = { ...DEFAULTS };
 try {
-  Object.assign(settings, JSON.parse(localStorage.getItem('scantooling.settings') || '{}'));
+  const stored = JSON.parse(localStorage.getItem('scantooling.settings') || '{}');
+  Object.assign(settings, stored, { startLook: P.startLook(stored) });
+  delete settings.whiten; // the switch that Clean and Scanned replaced
 } catch {
   // Choices that cannot be read are left at their defaults.
 }
@@ -43,6 +45,7 @@ const state = {
   undo: null,        // the list as it was before New document
   sensors: null,     // the scanner's last answer about paper and cover
   viewing: null,     // id of the page open in the big view
+  changingAll: false, // every kept page is being drawn again in one look
 };
 
 let bytes = null;    // bytes.json
@@ -148,7 +151,7 @@ function drawButtons() {
   el('left-out').textContent = P.leftOutLine(count);
   el('show-left-out').hidden = count.blank + count.removed === 0;
   el('show-left-out').textContent = state.seeLeftOut ? 'Hide them' : 'Show them';
-  const size = P.kept(state.list).reduce((sum, page) => sum + page.jpeg.size, 0);
+  const size = P.kept(state.list).reduce((sum, page) => sum + page.picture.size, 0);
   el('totals').textContent = count.kept ? `${pages(count.kept)}, about ${P.sizeWords(size)}` : '';
 }
 
@@ -183,6 +186,12 @@ function card({ page, number }) {
   img.loading = 'lazy';
   sheet.append(img);
 
+  // A page drawn another way than new pages start says so. The rest stay quiet.
+  const look = document.createElement('div');
+  look.className = 'look';
+  look.textContent = P.lookLine(page, settings);
+  look.title = look.textContent;
+
   const row = document.createElement('div');
   row.className = 'row';
   const act = document.createElement('button');
@@ -191,7 +200,7 @@ function card({ page, number }) {
   act.onclick = () => (out ? putBack(page.id) : remove(page.id));
   row.append(act);
 
-  box.append(top, sheet, row);
+  box.append(top, sheet, look, row);
   return box;
 }
 
@@ -233,7 +242,11 @@ function draw() {
 // ---- the big view -----------------------------------------------------------
 
 let viewerUrl = null;
-let viewerShows = null; // the jpeg the big picture was made from
+let viewerShows = null; // the picture the big view was made from
+let holding = false;    // the kept scan is on show in place of the page
+let scanView = { scan: null, turns: 0, url: null };
+
+const viewed = () => state.list.find((p) => p.id === state.viewing);
 
 function openViewer(id) {
   state.viewing = id;
@@ -247,21 +260,28 @@ function closeViewer() {
   drawViewer();
 }
 
+function forgetScanView() {
+  if (scanView.url) URL.revokeObjectURL(scanView.url);
+  scanView = { scan: null, turns: 0, url: null };
+}
+
 function drawViewer() {
-  const page = state.list.find((p) => p.id === state.viewing);
+  const page = viewed();
   if (!page) {
     if (el('viewer').open) el('viewer').close();
     if (viewerUrl) URL.revokeObjectURL(viewerUrl);
     viewerUrl = null;
     viewerShows = null;
+    holding = false;
+    forgetScanView();
     state.viewing = null;
     return;
   }
-  if (viewerShows !== page.jpeg) {
+  if (viewerShows !== page.picture) {
     if (viewerUrl) URL.revokeObjectURL(viewerUrl);
-    viewerUrl = URL.createObjectURL(page.jpeg);
-    viewerShows = page.jpeg;
-    el('viewer-img').src = viewerUrl;
+    viewerUrl = URL.createObjectURL(page.picture);
+    viewerShows = page.picture;
+    if (!holding) el('viewer-img').src = viewerUrl;
   }
   const keptPages = P.kept(state.list);
   const at = keptPages.findIndex((p) => p.id === page.id);
@@ -269,9 +289,62 @@ function drawViewer() {
   el('viewer-title').textContent =
     page.out === null ? `${name} · Page ${at + 1} of ${keptPages.length}` : `${name} · ${P.standing(page, 0)}`;
   el('viewer-remove').textContent = page.out === null ? 'Remove' : 'Put back';
-  const busy = !!page.turning;
+
+  // How this page is drawn. Nothing here can be pressed while it is drawing.
+  const busy = !!page.busy || state.changingAll;
+  for (const button of el('looks').children) {
+    button.setAttribute('aria-pressed', String(button.dataset.look === page.look));
+    button.disabled = busy;
+  }
+  el('look-says').textContent = P.lookSays({ ...page, bytes: page.picture.size });
+  el('page-straight').checked = page.straight;
+  el('page-straight').disabled = busy;
+  const all = P.useOnAllLabel(state.list, page.look);
+  el('look-all').hidden = all === '';
+  el('look-all').textContent = all;
+  el('look-all').disabled = busy || P.notYet(state.list, page.look).length === 0;
   el('turn-left').disabled = busy;
   el('turn-right').disabled = busy;
+}
+
+// The face as it came from the scanner, turned the way the page is turned.
+async function scanUrl(page) {
+  if (scanView.scan === page.scan && scanView.turns === page.turns) return scanView.url;
+  let picture = page.scan;
+  if (page.turns) {
+    const whole = await createImageBitmap(page.scan);
+    const sideways = page.turns % 2 === 1;
+    const canvas = new OffscreenCanvas(sideways ? whole.height : whole.width, sideways ? whole.width : whole.height);
+    const pen = canvas.getContext('2d');
+    pen.translate(canvas.width / 2, canvas.height / 2);
+    pen.rotate((page.turns * Math.PI) / 2);
+    pen.drawImage(whole, -whole.width / 2, -whole.height / 2);
+    whole.close();
+    picture = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+  }
+  forgetScanView();
+  scanView = { scan: page.scan, turns: page.turns, url: URL.createObjectURL(picture) };
+  return scanView.url;
+}
+
+// While the button is held, the kept scan stands in for the page.
+async function hold(on) {
+  const page = viewed();
+  if (!page || holding === on) return;
+  holding = on;
+  el('hold-scan').setAttribute('aria-pressed', String(on));
+  el('viewer-pic').classList.toggle('holding', on);
+  if (!on) {
+    el('viewer-img').src = viewerUrl;
+    return;
+  }
+  try {
+    const url = await scanUrl(page);
+    if (holding && state.viewing === page.id) el('viewer-img').src = url;
+  } catch (error) {
+    holding = false;
+    say(`The scan could not be shown: ${error.message}`, 'bad');
+  }
 }
 
 // Step to the page before or after, among the pages on screen.
@@ -306,7 +379,7 @@ function putBack(id) {
   changed();
 }
 
-function addPages(seq, cleaned, dpi, source) {
+function addPages(seq, cleaned, dpi, source, how) {
   const made = cleaned.map((page) => ({
     id: ++state.nextId,
     seq,
@@ -316,36 +389,104 @@ function addPages(seq, cleaned, dpi, source) {
     height: page.height,
     dpi,
     blank: page.blank,
-    jpeg: page.jpeg,
+    picture: page.picture,
+    form: page.form,
     thumb: URL.createObjectURL(page.thumb),
+    scan: page.scan,
+    look: how.look,
+    straight: how.straight,
+    turns: 0,
   }));
   state.list = P.addSheet(state.list, made, settings.blanks);
   changed();
 }
 
+// How new pages are drawn, as it stands at this moment.
+const startingAs = () => ({ look: settings.startLook, straight: settings.straighten });
+
 function forget(list) {
   for (const page of list) URL.revokeObjectURL(page.thumb);
 }
 
-async function turn(id, way) {
+// Draw a page again from its kept scan. `want` is any of { look, straight,
+// turns }; what it leaves out stays as the page has it. Answers whether the
+// page changed, and throws with the reason when it could not be drawn.
+async function redraw(id, want) {
   const page = state.list.find((p) => p.id === id);
-  if (!page || page.turning) return;
-  state.list = P.replace(state.list, id, { turning: true });
+  if (!page || page.busy) return false;
+  const how = { look: page.look, straight: page.straight, turns: page.turns, ...want };
+  if (how.look === page.look && how.straight === page.straight && how.turns === page.turns) return false;
+  state.list = P.replace(state.list, id, { busy: true });
   drawViewer();
   try {
-    const jpeg = await page.jpeg.arrayBuffer();
-    const { pages: turned } = await pool.run({ kind: 'turn', jpeg, dpi: page.dpi, turn: way }, [jpeg]);
-    const [now] = turned;
+    const scan = await page.scan.arrayBuffer();
+    const { pages: drawn } = await pool.run(
+      { kind: 'redraw', scan, dpi: page.dpi, look: P.lookOf(how.look).code, straight: how.straight, turns: how.turns },
+      [scan],
+    );
+    const [now] = drawn;
+    const thumb = URL.createObjectURL(now.thumb);
+    if (!state.list.some((p) => p.id === id)) {
+      URL.revokeObjectURL(thumb); // the page was cleared away meanwhile
+      return false;
+    }
     URL.revokeObjectURL(page.thumb);
     state.list = P.replace(state.list, id, {
-      turning: false, width: now.width, height: now.height, jpeg: now.jpeg, thumb: URL.createObjectURL(now.thumb),
+      busy: false, ...how, width: now.width, height: now.height, picture: now.picture, form: now.form, thumb,
     });
     changed();
+    return true;
   } catch (error) {
-    state.list = P.replace(state.list, id, { turning: false });
-    say(`The page could not be turned: ${error.message}`, 'bad');
+    state.list = P.replace(state.list, id, { busy: false });
     draw();
+    throw error;
   }
+}
+
+// One page, changed from the big view.
+async function change(id, want, failedWords) {
+  try {
+    await redraw(id, want);
+  } catch (error) {
+    say(`${failedWords}: ${error.message}`, 'bad');
+  }
+}
+
+const turn = (id, way) => {
+  const page = state.list.find((p) => p.id === id);
+  if (page) change(id, { turns: P.turnsAfter(page.turns, way) }, 'The page could not be turned');
+};
+
+// Every kept page in one look. A page that cannot be drawn again does not
+// stop the rest; it is named afterwards with its reason.
+async function useOnAll(look) {
+  if (state.changingAll) return;
+  const todo = P.notYet(state.list, look);
+  if (todo.length === 0) return;
+  const { name } = P.lookOf(look);
+  const total = todo.length;
+  let done = 0;
+  const failed = [];
+  state.changingAll = true;
+  const progress = () => say(`Changing ${pages(total)} to ${name}… ${done} done.`);
+  progress();
+  draw();
+  const lane = async () => {
+    while (todo.length) {
+      const page = todo.shift();
+      try {
+        await redraw(page.id, { look });
+        done += 1;
+      } catch (error) {
+        failed.push({ name: P.faceWords(page, state.list), reason: error.message });
+      }
+      progress();
+    }
+  };
+  await Promise.all(pool.workers.map(lane));
+  state.changingAll = false;
+  say(P.useOnAllOutcome(look, done, failed), failed.length ? 'bad' : 'good');
+  draw();
 }
 
 function newDocument() {
@@ -396,6 +537,7 @@ function cleanFailed(error) {
 
 async function onSheet(sheet) {
   const seq = ++state.seq;
+  const how = startingAs();
   say(`Scanning… ${sheets(sheet.number)} in.`);
   // The scanner is held back when the clean-up falls behind, so the tab
   // never holds more than a few sheets of raw picture at once.
@@ -404,11 +546,11 @@ async function onSheet(sheet) {
     .run(
       {
         kind: 'sheet', front: sheet.front, back: sheet.back, width: sheet.width, dpi: sheet.dpi,
-        flags: P.cleanFlags(settings, true),
+        flags: P.cleanFlags(settings, true), look: P.lookOf(how.look).code,
       },
       [sheet.front.buffer, sheet.back.buffer],
     )
-    .then(({ pages: cleaned }) => addPages(seq, cleaned, sheet.dpi, 'scan'), cleanFailed);
+    .then(({ pages: cleaned }) => addPages(seq, cleaned, sheet.dpi, 'scan', how), cleanFailed);
 }
 
 async function startScan() {
@@ -477,11 +619,15 @@ async function addFiles(files) {
   say(`Adding ${files.length === 1 ? '1 picture' : `${files.length} pictures`}…`);
   let failed = null;
   const flags = P.cleanFlags({ ...settings, bothSides: false }, false);
+  const how = startingAs();
   const work = [...files].map((file) => {
     const seq = ++state.seq;
     return pool
-      .run({ kind: 'picture', file, dpi: settings.dpi, flags })
-      .then(({ pages: cleaned }) => addPages(seq, cleaned, settings.dpi, 'picture'), (error) => (failed = error));
+      .run({ kind: 'picture', file, dpi: settings.dpi, flags, look: P.lookOf(how.look).code })
+      .then(
+        ({ pages: cleaned }) => addPages(seq, cleaned, settings.dpi, 'picture', how),
+        (error) => (failed = error),
+      );
   });
   await Promise.all(work);
   if (failed) say(failed.message, 'bad');
@@ -495,12 +641,13 @@ async function makePdf() {
   const keptPages = P.kept(state.list);
   const list = await Promise.all(
     keptPages.map(async (page) => ({
-      width: page.width, height: page.height, dpi: page.dpi, jpeg: await page.jpeg.arrayBuffer(),
+      width: page.width, height: page.height, dpi: page.dpi, form: page.form,
+      picture: await page.picture.arrayBuffer(),
     })),
   );
   const { pdf } = await pool.run(
     { kind: 'pdf', pages: list, date: P.pdfDate(new Date()) },
-    list.map((page) => page.jpeg),
+    list.map((page) => page.picture),
   );
   return new Blob([pdf], { type: 'application/pdf' });
 }
@@ -569,13 +716,54 @@ function wireChoices() {
       keep();
     };
   }
-  for (const id of ['blanks', 'straighten', 'whiten', 'buttonScans']) {
+  for (const id of ['blanks', 'straighten', 'buttonScans']) {
     el(id).checked = settings[id];
     el(id).onchange = (event) => {
       settings[id] = event.target.checked;
       keep();
+      drawGrid(); // a page says how it differs from these choices
     };
   }
+  el('startLook').replaceChildren(...P.LOOKS.map((look) => new Option(look.name, look.id)));
+  el('startLook').value = settings.startLook;
+  el('startLook').onchange = (event) => {
+    settings.startLook = event.target.value;
+    keep();
+    drawGrid();
+  };
+}
+
+function wireLooks() {
+  el('looks').replaceChildren(
+    ...P.LOOKS.map((look) => {
+      const button = document.createElement('button');
+      button.textContent = look.name;
+      button.dataset.look = look.id;
+      button.onclick = () => change(state.viewing, { look: look.id }, 'The look could not be changed');
+      return button;
+    }),
+  );
+  el('page-straight').onchange = (event) => {
+    change(state.viewing, { straight: event.target.checked }, 'The page could not be drawn again');
+  };
+  el('look-all').onclick = () => {
+    const page = viewed();
+    if (page) useOnAll(page.look);
+  };
+  // The scan shows for as long as the button is held, by finger, mouse or key.
+  const button = el('hold-scan');
+  button.onpointerdown = (event) => {
+    button.setPointerCapture(event.pointerId);
+    hold(true);
+  };
+  for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
+    button.addEventListener(end, () => hold(false));
+  }
+  button.oncontextmenu = (event) => event.preventDefault(); // a long press on a phone
+  button.onkeydown = (event) => {
+    if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) hold(true);
+  };
+  button.onkeyup = () => hold(false);
 }
 
 function wireButtons() {
@@ -605,15 +793,17 @@ function wireButtons() {
     draw();
   };
 
+  wireLooks();
   el('viewer-close').onclick = closeViewer;
   el('viewer').addEventListener('close', () => {
     state.viewing = null;
+    drawViewer();
   });
   el('viewer').addEventListener('click', (event) => {
     if (event.target === el('viewer')) closeViewer(); // a press outside the picture
   });
   el('viewer-remove').onclick = () => {
-    const page = state.list.find((p) => p.id === state.viewing);
+    const page = viewed();
     if (!page) return;
     if (page.out === null) remove(page.id);
     else putBack(page.id);
@@ -627,6 +817,7 @@ function wireButtons() {
   el('earlier').onclick = () => moveBy(-1);
   el('later').onclick = () => moveBy(1);
   el('viewer').addEventListener('keydown', (event) => {
+    if (event.target.matches('select, input')) return;
     if (event.key === 'ArrowLeft') step(-1);
     else if (event.key === 'ArrowRight') step(1);
     else if (event.key === 'Delete' || event.key === 'Backspace') el('viewer-remove').click();
@@ -665,6 +856,6 @@ async function begin() {
 }
 
 // For checking the page from a script: nothing here is used by the page itself.
-window.scanTooling = { state, settings, addFiles, addPages, makePdf, pool };
+window.scanTooling = { state, settings, addFiles, addPages, makePdf, pool, redraw, useOnAll };
 
 begin();

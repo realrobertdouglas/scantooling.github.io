@@ -3,11 +3,14 @@
 // Nothing here touches the screen, the scanner or a file, so all of it is
 // covered by pages.test.js.
 //
-// A page is { id, seq, side, source, width, height, dpi, blank, out }. `seq` is
-// the order its sheet came in, `side` is 0 for a front, 1 for a back, and
-// `source` is 'scan' for a sheet from the scanner or 'picture' for a file. `out`
-// says why a page is left out of the PDF: null (it is kept), 'blank' (the
-// clean-up judged it empty) or 'removed' (a person removed it).
+// A page is { id, seq, side, source, width, height, dpi, blank, out, look,
+// straight, turns }. `seq` is the order its sheet came in, `side` is 0 for a
+// front, 1 for a back, and `source` is 'scan' for a sheet from the scanner or
+// 'picture' for a file. `out` says why a page is left out of the PDF: null (it
+// is kept), 'blank' (the clean-up judged it empty) or 'removed' (a person
+// removed it). `look`, `straight` and `turns` say how the page is drawn from
+// its kept scan: which look, straightened and trimmed or not, and how many
+// quarter turns to the right.
 
 /// Put the faces of one sheet into the list where the sheet belongs. Sheets
 /// can finish their clean-up out of order, so the place is found by `seq`.
@@ -149,10 +152,72 @@ export function pdfDate(date) {
 
 /// The switches the clean-up takes, as the one number the core reads.
 /// These values are the constants at the top of crates/web/src/lib.rs.
-export function cleanFlags({ straighten, blanks, whiten, bothSides }, fromScanner) {
-  return (
-    (straighten ? 1 : 0) | (blanks ? 2 : 0) | (whiten ? 4 : 0) | (fromScanner ? 8 : 0) | (bothSides ? 16 : 0)
-  );
+export function cleanFlags({ straighten, blanks, bothSides }, fromScanner) {
+  return (straighten ? 1 : 0) | (blanks ? 2 : 0) | (fromScanner ? 8 : 0) | (bothSides ? 16 : 0);
+}
+
+// ---- looks ------------------------------------------------------------------
+
+/// The looks a page can take, in the order their buttons stand. `code` is the
+/// number the core reads (crates/web/src/lib.rs).
+export const LOOKS = [
+  { id: 'scanned', code: 0, name: 'Scanned', says: 'The page as the scanner saw it.' },
+  { id: 'clean', code: 1, name: 'Clean', says: 'The paper is lifted to white. Colour stays.' },
+  { id: 'grey', code: 2, name: 'Grey', says: 'Clean, with the colour taken out.' },
+  { id: 'bw', code: 3, name: 'Black and white', says: 'Pure black on white, stored bit for bit.' },
+];
+
+/// One look by its id. An id nobody knows reads as Clean.
+export const lookOf = (id) => LOOKS.find((look) => look.id === id) || LOOKS[1];
+
+/// The look new pages start in, from the choices kept between visits. Before
+/// looks there was only a "Whiten the paper" switch: off meant what Scanned
+/// means now.
+export function startLook(stored) {
+  if (LOOKS.some((look) => look.id === stored.startLook)) return stored.startLook;
+  return stored.whiten === false ? 'scanned' : 'clean';
+}
+
+/// A page's quarter turns after one more: `way` is 0 for left, 1 for right.
+export const turnsAfter = (turns, way) => (turns + (way === 1 ? 1 : 3)) % 4;
+
+/// The kept pages that are not yet in `look`.
+export const notYet = (list, look) => kept(list).filter((page) => page.look !== look);
+
+/// What the button that sets every kept page to one look says, or '' when
+/// there is no such press to offer: one page or none is kept.
+export function useOnAllLabel(list, look) {
+  const count = kept(list).length;
+  if (count < 2) return '';
+  const { name } = lookOf(look);
+  if (notYet(list, look).length === 0) return `All ${count} pages are ${name}`;
+  return `Use ${name} on all ${count} pages`;
+}
+
+/// What a page says under its picture: how it differs from the way new pages
+/// start. A page drawn the usual way says nothing.
+export function lookLine(page, { startLook: usual, straighten }) {
+  const parts = [];
+  if (page.look !== usual) parts.push(lookOf(page.look).name);
+  if (page.straight !== straighten) parts.push(page.straight ? 'straightened' : 'not straightened');
+  const line = parts.join(', ');
+  return line.charAt(0).toUpperCase() + line.slice(1);
+}
+
+/// What the big view says under the look buttons.
+export function lookSays(page) {
+  if (page.busy) return 'Drawing the page again…';
+  return `${lookOf(page.look).says} This page is ${sizeWords(page.bytes)}.`;
+}
+
+/// How a run that set many pages to one look ended. `failed` is a list of
+/// { name, reason } for the pages that could not be drawn again.
+export function useOnAllOutcome(look, done, failed) {
+  const { name } = lookOf(look);
+  const good = done === 1 ? `1 page is now ${name}.` : `${done} pages are now ${name}.`;
+  if (failed.length === 0) return good;
+  const bad = failed.map(({ name: which, reason }) => `${which} could not be drawn again: ${reason}`).join(' ');
+  return done === 0 ? bad : `${good} ${bad}`;
 }
 
 /// A size in words: "630 KB", "33 MB".

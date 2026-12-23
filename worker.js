@@ -1,6 +1,6 @@
 // The slow work, off to one side so the page stays live: cleaning a scanned
-// sheet, turning a page, and writing the PDF. All three are done by
-// core.wasm, which is crates/web built for a browser.
+// sheet, drawing a page again from its kept scan, and writing the PDF. All
+// three are done by core.wasm, which is crates/web built for a browser.
 //
 // The page sends { id, kind, … } and gets back { id, … } or { id, error }.
 
@@ -52,6 +52,10 @@ async function call(work) {
   }
 }
 
+// A page's picture is a JPEG, or a PNG of one bit a pixel when it is black
+// and white. The number is the core's `form`.
+const TYPES = ['image/jpeg', 'image/png'];
+
 function readPages(payload) {
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   let at = 0;
@@ -65,24 +69,28 @@ function readPages(payload) {
     at += 4;
     return n;
   };
+  const bytes = () => {
+    const length = number();
+    at += length;
+    return payload.slice(at - length, at);
+  };
   const pages = [];
   const count = number();
   for (let i = 0; i < count; i++) {
-    const page = { width: number(), height: number(), blank: number() !== 0, ink: real(), turned: real(), side: number() };
-    const length = number();
-    page.jpeg = payload.slice(at, at + length);
-    at += length;
+    const page = {
+      width: number(), height: number(), blank: number() !== 0, ink: real(), turned: real(), side: number(),
+      form: number(),
+    };
+    page.picture = bytes();
+    page.scan = bytes();
     pages.push(page);
   }
   return pages;
 }
 
 // A small picture of the page for the grid.
-async function thumb(jpeg) {
-  const whole = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }), {
-    resizeWidth: 360,
-    resizeQuality: 'medium',
-  });
+async function thumb(picture) {
+  const whole = await createImageBitmap(picture, { resizeWidth: 360, resizeQuality: 'medium' });
   const canvas = new OffscreenCanvas(whole.width, whole.height);
   canvas.getContext('2d').drawImage(whole, 0, 0);
   whole.close();
@@ -92,6 +100,7 @@ async function thumb(jpeg) {
 async function finished(pages) {
   const out = [];
   for (const page of pages) {
+    const picture = new Blob([page.picture], { type: TYPES[page.form] });
     out.push({
       width: page.width,
       height: page.height,
@@ -99,8 +108,11 @@ async function finished(pages) {
       ink: page.ink,
       turned: page.turned,
       side: page.side,
-      jpeg: new Blob([page.jpeg], { type: 'image/jpeg' }),
-      thumb: await thumb(page.jpeg),
+      form: page.form,
+      picture,
+      thumb: await thumb(picture),
+      // The face as it came, so the page can be drawn again in another look.
+      scan: page.scan.length ? new Blob([page.scan], { type: 'image/jpeg' }) : null,
     });
   }
   return out;
@@ -129,7 +141,7 @@ async function decode(file) {
 function pdfList(pages, date) {
   const stamp = new TextEncoder().encode(date);
   let total = 4 + stamp.length + 4;
-  for (const page of pages) total += 16 + page.jpeg.byteLength;
+  for (const page of pages) total += 20 + page.picture.byteLength;
   const list = new Uint8Array(total);
   const view = new DataView(list.buffer);
   let at = 0;
@@ -145,24 +157,25 @@ function pdfList(pages, date) {
     number(page.width);
     number(page.height);
     number(page.dpi);
-    number(page.jpeg.byteLength);
-    list.set(new Uint8Array(page.jpeg), at);
-    at += page.jpeg.byteLength;
+    number(page.form);
+    number(page.picture.byteLength);
+    list.set(new Uint8Array(page.picture), at);
+    at += page.picture.byteLength;
   }
   return list;
 }
 
 const jobs = {
-  async sheet({ front, back, width, dpi, flags }) {
+  async sheet({ front, back, width, dpi, flags, look }) {
     const payload = await call(() => {
       const f = hand(front);
       const b = hand(back);
-      return wasm.clean_sheet(f, front.length, b, back.length, width, dpi, flags);
+      return wasm.clean_sheet(f, front.length, b, back.length, width, dpi, flags, look);
     });
     return { pages: await finished(readPages(payload)) };
   },
 
-  async picture({ file, dpi, flags }) {
+  async picture({ file, dpi, flags, look }) {
     let decoded;
     try {
       decoded = await decode(file);
@@ -170,13 +183,15 @@ const jobs = {
       throw new Error(`${file.name} is not a picture this browser can open.`);
     }
     const { rgb, width } = decoded;
-    const payload = await call(() => wasm.clean_picture(hand(rgb), rgb.length, width, dpi, flags));
+    const payload = await call(() => wasm.clean_picture(hand(rgb), rgb.length, width, dpi, flags, look));
     return { pages: await finished(readPages(payload)) };
   },
 
-  async turn({ jpeg, dpi, turn }) {
-    const bytes = new Uint8Array(jpeg);
-    const payload = await call(() => wasm.turn_page(hand(bytes), bytes.length, dpi, turn));
+  // Draw a page again from its kept scan: another look, straightened or
+  // not, turned or not.
+  async redraw({ scan, dpi, look, straight, turns }) {
+    const bytes = new Uint8Array(scan);
+    const payload = await call(() => wasm.redraw(hand(bytes), bytes.length, dpi, look, straight ? 1 : 0, turns));
     return { pages: await finished(readPages(payload)) };
   },
 
